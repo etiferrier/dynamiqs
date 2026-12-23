@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from diffrax import AbstractRungeKutta, Bosh3, Euler, Midpoint, ODETerm
 from diffrax._custom_types import VF, Args, BoolScalarLike, Control, RealScalarLike, Y
 from diffrax._local_interpolation import LocalLinearInterpolation
+from jax.scipy.linalg import cho_solve
 from jaxtyping import PyTree
 
 from ...gradient import Forward, Gradient
@@ -634,10 +635,15 @@ def unrotated_cholesky_normalize(S: QArray, rho: QArray) -> QArray:
     # Then T^{†(-1)} @ C = S^{-1/2}, with an error of order (S - I)^2. As C is
     # unitary, the scheme stays trace-preserving. We replace rho_k by
     #   M @ rho_k @ M^†, with M = T^{†(-1)} @ C.
+    # To compute C, we multiply both factors by I + K/2:
+    #   C = (I - K^2/4)^{-1} @ (I + K + K^2/4).
+    # I - K^2/4 is Hermitian positive definite, so a Cholesky solve is enough. It is
+    # faster than the LU solve of the first formula, in particular on GPU.
     T = jnp.linalg.cholesky(S.to_jax())
     identity = jnp.eye(T.shape[-1], dtype=T.dtype)
     K = 0.5 * (T.conj().mT - T)
-    C = jnp.linalg.solve(identity - 0.5 * K, identity + 0.5 * K)
+    K2 = 0.25 * K @ K
+    C = cho_solve((jnp.linalg.cholesky(identity - K2), True), identity + K + K2)
     # solve T^† @ M = C => M = T^{†(-1)} @ C
     M = jax.lax.linalg.triangular_solve(
         T, C, lower=True, transpose_a=True, conjugate_a=True, left_side=True
